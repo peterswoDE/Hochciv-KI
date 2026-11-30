@@ -19,6 +19,14 @@ echten Stand – der Server schickt seinen Würfelzustand (S.seed) nicht mit, lo
 Technologiewürfe würden sonst vom Server abweichen. Probieren (fork/trials) bleibt lokal.
 
 Aufbau (Login, Lobbys, Rundenspiele, Matchmaking, Panel) nach dem Online-Client von Hochciv-KI.
+
+Der Server begrenzt jedes Konto (Zahlen in limits.py): Züge, Engine-Zeit, Aufrufe, Chat,
+Sockets (ein Bot hat 3) und Spiele pro Besitzer. Jede Ablehnung ist ein Strike, 30 sperren den
+Bot für eine Stunde. Der Client bleibt deshalb unter den Limits: alle Anfragen warten auf die
+eigenen Buckets (Limits), ein Live-Spiel nimmt erst den Platz (REST), dann einen freien Socket,
+eine Lobby, die den Bot abgelehnt hat, wird nicht erneut versucht, die Spieleliste kommt aus
+dem Cache (ETag), und eine Ablehnung durch ein Limit wird abgewartet (retryAfter) statt als
+abgelehnter Zug zu zählen. Während einer Sperre geht nichts raus, danach meldet er sich neu an.
 """
 from __future__ import annotations
 
@@ -45,6 +53,8 @@ sys.path[:0] = [str(ROOT / "template"), str(ROOT)]
 
 from hcbots.bridge import Bridge               # noqa: E402
 from hcbots.turn import Turn                   # noqa: E402
+
+from .limits import MOVES, SOCKETS, LimitError, Limits, refusal   # noqa: E402
 
 log = logging.getLogger("hcbots")
 
@@ -392,6 +402,8 @@ class OnlineTurn(Turn):
             try:
                 self.send_fn(type_, params)
                 self.sent += 1
+            except LimitError:
+                raise                    # not the move: the account's limit (Conn.play_turn)
             except RuntimeError as e:
                 err = str(e)
             self.sync()
@@ -470,7 +482,7 @@ class Brain:
             try:
                 try:
                     bot.turn(t)
-                except TurnOver:
+                except (TurnOver, LimitError):
                     raise
                 except Exception:  # noqa: BLE001 - a bug in the bot: end the turn anyway
                     logger.exception("%s: bot failed in round %s", key, state.get("round"))
@@ -517,29 +529,78 @@ class Account:
         self.is_bot = False          # logged in as a bot account (set by login)
         self.http = requests.Session()
         self.lock = threading.Lock()  # the cookie jar is shared by all threads
+        self.login_lock = threading.RLock()
+        self.checked_at = 0.0        # when the session was last seen alive (ensure_login)
+        self.limits = Limits(log)
+        self.list_cache = None       # (etag, body, time) of GET /api/async
+        self.list_lock = threading.Lock()
+
+    def request(self, method, path, **kw):
+        """A REST call within the limits: waits for the tokens of a Rundenspiel call, raises
+        LimitError on a refusal by a limit (429, or 403 'suspended') and while suspended."""
+        event = f"{method} {path}" if path == "/api/async" else path
+        if self.limits.bucket_of(event) is not None:
+            self.limits.before(event)
+        else:
+            self.limits.check()
+        with self.lock:
+            r = self.http.request(method, self.url + path, timeout=20, **kw)
+        if r.status_code in (403, 429):
+            try:
+                body = r.json()
+            except ValueError:
+                body = {}
+            if r.status_code == 429 and "retryAfter" not in body and r.headers.get("Retry-After"):
+                body = dict(body, retryAfter=r.headers["Retry-After"])
+            err = refusal(body, r.status_code)
+            if err:
+                self.limits.note(err, event)
+                raise err
+        return r
 
     def get(self, path, **kw):
-        with self.lock:
-            return self.http.get(self.url + path, timeout=20, **kw)
+        return self.request("GET", path, **kw)
 
     def post(self, path, **kw):
-        with self.lock:
-            return self.http.post(self.url + path, timeout=20, **kw)
+        return self.request("POST", path, **kw)
+
+    def async_list(self, max_age=0.0):
+        """GET /api/async through a cache: a body younger than `max_age` s is used as it is,
+        else the server is asked with If-None-Match (a 304 doesn't count against the limit)."""
+        with self.list_lock:
+            etag, body, at = self.list_cache or (None, None, 0.0)
+            if body is not None and time.time() - at < max_age:
+                return body
+            r = self.get("/api/async", headers={"If-None-Match": etag} if etag and body is not None else {})
+            if r.status_code == 304 and body is not None:
+                self.limits.list.give()
+            else:
+                r.raise_for_status()
+                body, etag = r.json(), r.headers.get("ETag")
+            self.list_cache = (etag, body, time.time())
+            return body
 
     def cookie(self):
         with self.lock:
             return "; ".join(f"{c.name}={c.value}" for c in self.http.cookies)
 
     def login(self):
+        with self.login_lock:
+            self._login()
+
+    def _login(self):
+        self.limits.check()
         if self.token:
             # no Origin header: the server's origin check lets non-browser bot logins through
             r = self.post("/api/auth/bot", headers={"Authorization": f"Bearer {self.token}"})
             if r.status_code in (401, 403):
-                raise RuntimeError(f"bot login refused: {r.json().get('error', r.status_code)}")
+                body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                raise RuntimeError(f"bot login refused: {body.get('error', r.status_code)}")
         elif self.user:
             r = self.post("/api/auth/login", json={"username": self.user, "password": self.password})
         else:
             self.name = self.name or "Gast"
+            self.limits.max_sockets = SOCKETS["guest"]
             log.info("playing as guest %s", self.name)
             return
         r.raise_for_status()
@@ -550,19 +611,34 @@ class Account:
         me = me.get("user") or me
         self.user = me.get("username", self.user)
         self.is_bot = me.get("accountType") == "bot"
+        self.limits.max_sockets = SOCKETS["bot" if self.is_bot else "user"]
         if self.is_bot:
             self.name = self.user        # a player-bot plays under its account name
         self.name = self.name or self.user
+        self.checked_at = time.time()
         log.info("logged in as %s (%s)", self.user, "bot account" if self.is_bot else "regular account")
 
     def check_login(self) -> bool:
-        """Sessions expire, and a renewed token or a banned owner ends them: log in again (the
-        bot login fails loudly when the token no longer works). True if it logged in again."""
-        if not (self.token or self.user) or self.get("/api/auth/me").status_code != 401:
+        """Sessions expire, and a renewed token, a banned owner or a suspension end them: log in
+        again (the bot login fails loudly when the token no longer works, with LimitError while
+        the bot is suspended). True if it logged in again."""
+        if not (self.token or self.user):
             return False
-        log.warning("session ended, logging in again")
-        self.login()
-        return True
+        with self.login_lock:
+            if self.get("/api/auth/me").status_code != 401:
+                self.checked_at = time.time()
+                return False
+            log.warning("session ended, logging in again")
+            self._login()
+            return True
+
+    def ensure_login(self, max_age=10.0):
+        """Before a socket is opened: the session must be alive, or the server takes the socket
+        for a guest's (a bot then sits in lobbies as a guest, can't chat and spoils ranked
+        games). Checks at most every `max_age` s."""
+        self.limits.check()
+        if (self.token or self.user) and time.time() - self.checked_at > max_age:
+            self.check_login()
 
 
 class Conn:
@@ -570,7 +646,8 @@ class Conn:
 
     EVENTS = ("game:start", "state:update", "placement:start", "draft:update", "game:over", "session:kicked",
               "async:update", "match:found", "match:ready", "match:cancelled", "turn:timeout",
-              "lobby:player:updated", "lobby:config:update", "session:rematch", "player:joined", "player:left")
+              "lobby:player:updated", "lobby:config:update", "session:rematch", "player:joined", "player:left",
+              "state:rev")
 
     def __init__(self, mgr, tag):
         self.mgr, self.acc, self.brain = mgr, mgr.acc, mgr.brain
@@ -579,6 +656,8 @@ class Conn:
         self.stash = []              # events put aside while waiting for an update
         self.sio = None
         self.closing = False         # closed on purpose: a disconnect is no reason to reconnect
+        self.slot = False            # holds one of the account's sockets (Limits)
+        self.socket_wait = 30.0      # how long connect waits for a free socket
 
     def connect(self, tries=4):
         """Open the socket. The first request may take a while on a slow network (engine.io's
@@ -593,6 +672,19 @@ class Conn:
                 time.sleep(5 * attempt)
 
     def _connect(self):
+        # The session must be alive (else the socket is a guest's) and the account may have
+        # only so many sockets (a socket over the limit is a strike).
+        self.acc.ensure_login()
+        if not self.slot:
+            self.acc.limits.open_socket(self.socket_wait)
+            self.slot = True
+        try:
+            self._open()
+        except Exception:
+            self.close()
+            raise
+
+    def _open(self):
         # No socket.io reconnect: it comes back without the login (the server then refuses a
         # bot's seat and its Rundenspiele). next_event reconnects with a fresh client instead.
         self.sio = sio = socketio.Client(reconnection=False, logger=False, engineio_logger=False, request_timeout=20)
@@ -611,8 +703,15 @@ class Conn:
             self.sio.on(ev, (lambda e: lambda data=None: self.events.put((e, data)))(ev))
         self.sio.on("disconnect", lambda *a: self.events.put(("disconnect", sio)))
         self.sio.on("connect", lambda: self.events.put(("connect", None)))
+        # sent right before the server closes the socket: too many sockets, or suspended
+        self.sio.on("limit", lambda data=None: self.on_limit(data))
         self.sio.connect(self.acc.url, headers={"Cookie": self.acc.cookie(), "Origin": self.acc.url},
                          transports=["polling", "websocket"], wait_timeout=20)
+
+    def on_limit(self, data):
+        err = refusal(data)
+        if err:
+            self.acc.limits.note(err, "socket")
 
     def close(self):
         self.closing = True
@@ -621,20 +720,42 @@ class Conn:
                 self.sio.disconnect()
         except Exception:  # noqa: BLE001
             pass
+        if self.slot:
+            self.slot = False
+            self.acc.limits.close_socket()
 
     def reconnect(self):
         self.close()
         self.connect()
 
+    MOVE_TRIES = 4               # a move refused by a limit is sent again after retryAfter
+
     def call(self, event, data, timeout=30):
-        if not self.sio.connected and not self.closing:
+        """Send `event` and return the ack; RuntimeError when the server refuses it, LimitError
+        when a limit does. Waits for the account's tokens first; a move or call refused by a
+        rate limit or the engine budget is sent again after the time the server names."""
+        if not self.sio or (not self.sio.connected and not self.closing):
             # the socket is gone without a disconnect event we act on (e.g. a reconnect that
             # failed half way): ask next_event to reconnect instead of failing every call
             self.events.put(("disconnect", self.sio))
-        res = self.sio.call(event, data, timeout=timeout)
-        if isinstance(res, dict) and res.get("error"):
-            raise RuntimeError(f"{event}: {res['error']}")
-        return res
+        limits = self.acc.limits
+        for attempt in range(1, self.MOVE_TRIES + 1):
+            limits.before(event)
+            t0 = time.monotonic()
+            res = self.sio.call(event, data, timeout=timeout)
+            if event in MOVES:
+                limits.after_move(time.monotonic() - t0)
+            if not (isinstance(res, dict) and res.get("error")):
+                return res
+            err = refusal(res)
+            if not err:
+                raise RuntimeError(f"{event}: {res['error']}")
+            limits.note(err, event)
+            if err.code not in ("rate_limited", "engine_budget") or event in ("chat:send", "async:chat") \
+                    or attempt == self.MOVE_TRIES or (err.retry_after or 1) > 120:
+                raise LimitError(f"{event}: {err}", err.code, err.retry_after)
+            time.sleep(err.retry_after or 1)       # before() waits for the rest
+        raise AssertionError("unreachable")
 
     def command(self, name, data=None):
         """Run `name` in this connection's thread (from the panel or the manager)."""
@@ -647,11 +768,15 @@ class Conn:
             # again if the session ended and open a fresh socket; its connect event follows
             self.log.warning("connection lost, reconnecting")
             try:
-                self.acc.check_login()
-                self.reconnect()
+                self.reconnect()             # logs in again first if the session ended
             except Exception as e:  # noqa: BLE001 - try again later
-                self.log.warning("reconnect failed (%s), next try in 30 s", e)
-                time.sleep(30)
+                # suspended: no login before the suspension ends (every try would be refused)
+                wait = 30.0
+                if isinstance(e, LimitError):
+                    wait = max(5.0, min(self.acc.limits.suspended_for() or e.retry_after or 30.0, 600.0))
+                self.log.warning("reconnect failed (%s), next try in %d s", e, wait)
+                time.sleep(wait)
+                self.closing = False         # close() in the failed try: still meant to be online
                 # _connect has already replaced self.sio: the retry must name the new socket,
                 # or the check above ignores it and the client stays offline for good
                 self.events.put((ev, self.sio))
@@ -664,6 +789,9 @@ class Conn:
     def guarded(self, fn, *args):
         try:
             return fn(*args)
+        except LimitError as e:      # waits for the limit; the next poll or tick tries again
+            game = self.game_of(args)
+            self.log.warning("%s held back%s: %s", fn.__name__, f" ({game})" if game else "", e)
         except Exception:  # noqa: BLE001 - one bad turn must not stop the client
             game = self.game_of(args)
             self.log.exception("%s failed%s", fn.__name__, f" ({game})" if game else "")
@@ -692,8 +820,14 @@ class Conn:
     def play_turn(self, state, me, key, send, latest, brain=None):
         """Play the turn of seat `me` in game `key`. `send(type, params)` raises on a refused
         action; `latest()` returns the newest server state. False if the server refused to end
-        the turn: the caller tries again."""
-        return (brain or self.brain.on(None)).play(state, me, key, send, latest, self.log)
+        the turn, or a limit held it back: the caller tries again."""
+        try:
+            return (brain or self.brain.on(None)).play(state, me, key, send, latest, self.log)
+        except LimitError as e:
+            # not the engine refusing a move: the account's limit. The turn goes on later
+            # (the next poll, or the live retry) from the server's state.
+            self.log.warning("%s: turn held back by a limit, continues later: %s", key, e)
+            return False
 
 
 class LiveGame(Conn):
@@ -719,6 +853,8 @@ class LiveGame(Conn):
         self.connected = False       # the first connect event is the initial connection
         self.rebinds = 0             # failed seat bindings after reconnects in a row
         self.retry_at = 0.0          # when to try the turn again (0 = no need)
+        self.last_state_request = 0.0
+        self.limit_code = None       # the limit the game failed on (Manager.live_ended waits then)
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True, name=f"live-{self.id}")
 
@@ -745,13 +881,15 @@ class LiveGame(Conn):
     # ---------------------------------------------------------------- thread
     def run(self):
         try:
-            self.connect()
+            # the seat first (REST), then the socket: a refused join costs no socket
             if self.host_cfg:
-                self.open_lobby()
+                seat = self.open_lobby()
             elif self.match:
-                self.enter(self.match["sessionId"], self.match["password"], self.match["clientId"])
+                seat = (self.match["sessionId"], self.match["password"], self.match["clientId"])
             else:
-                self.join()
+                seat = self.join()
+            self.connect()
+            self.enter(*seat)
             while self.phase not in self.DONE:
                 try:
                     ev, data = self.next_event(2)
@@ -763,6 +901,9 @@ class LiveGame(Conn):
                 # the server's 15 s rebroadcast stops 30 s after the last accepted action
                 if self.retry_at and time.time() >= self.retry_at:
                     self.guarded(self.live_turn)
+        except LimitError as e:
+            self.log.warning("live game given up: %s", e)
+            self.phase, self.note, self.limit_code = "failed", str(e), e.code
         except Exception as e:  # noqa: BLE001
             self.log.exception("live game failed")
             self.phase, self.note = "failed", str(e)
@@ -772,13 +913,20 @@ class LiveGame(Conn):
             self.mgr.live_ended(self)
 
     def join(self):
+        """Take a seat in the lobby (REST). A refusal (full, started, the host's bot filter,
+        kicked before) keeps the bot out of that lobby for a while."""
         s, client_id = self.lobby, secrets.token_hex(16)
         r = self.acc.post("/api/sessions/join", json={
             "joinCode": s["joinCode"], "password": s["password"],
             "player": {"name": self.acc.name, "clientId": client_id, "civ": "random", "ability": "random"}})
         if r.status_code != 200:
-            raise RuntimeError(f"join refused: {r.json().get('error', r.status_code)}")
-        self.enter(r.json()["sessionId"], s["password"], client_id)
+            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            if body.get("code") == "too_many_games":   # the owner's bots: not this lobby's fault
+                raise LimitError(f"join refused: {body.get('error')}", "too_many_games", 900)
+            if s.get("id") and r.status_code < 500:
+                self.mgr.refuse(s["id"], 120)
+            raise RuntimeError(f"join refused: {body.get('error', r.status_code)}")
+        return r.json()["sessionId"], s["password"], client_id
 
     def open_lobby(self):
         client_id = secrets.token_hex(16)
@@ -789,12 +937,15 @@ class LiveGame(Conn):
         r = self.acc.post("/api/sessions", json={
             "config": cfg, "host": {"name": self.acc.name, "clientId": client_id, "civ": "random", "ability": "random"}})
         if r.status_code not in (200, 201):
-            raise RuntimeError(f"lobby not created: {r.json().get('error', r.status_code)}")
+            body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            if body.get("code") == "too_many_games":   # 5 open lobbies / 20 new an hour per owner
+                raise LimitError(f"lobby not created: {body.get('error')}", "too_many_games", 900)
+            raise RuntimeError(f"lobby not created: {body.get('error', r.status_code)}")
         b = r.json()
         self.join_code = b.get("joinCode")
-        self.enter(b["sessionId"], b["password"], client_id)
         self.log.info("hosting lobby %s (%s, %s empires, %s KI%s)", self.join_code, cfg.get("mapKey"),
                       cfg.get("playerCount"), cfg.get("kiCount"), ", ranked" if cfg["ranked"] else "")
+        return b["sessionId"], b["password"], client_id
 
     def enter(self, session_id, password, client_id):
         ack = self.call("session:connect", {"sessionId": session_id, "password": password, "clientId": client_id})
@@ -812,7 +963,8 @@ class LiveGame(Conn):
                 self.drop("left", f"lobby: {why}")
                 return
         self.log.info("in lobby %s (seat %s)", session_id, ack.get("playerIndex"))
-        if self.mgr.settings["greeting"]:
+        # a bot may chat once in 10 s: no greeting rather than a refusal (a strike)
+        if self.mgr.settings["greeting"] and self.acc.limits.chat.delay() == 0:
             try:
                 self.call("chat:send", {"kind": "text", "text": self.mgr.settings["greeting"]})
             except Exception as e:  # noqa: BLE001
@@ -853,6 +1005,7 @@ class LiveGame(Conn):
             if ev == "game:start":
                 self.g["yourIndex"] = data["yourIndex"]
                 self.g["state"] = data["state"]
+                self.g["rev"] = data.get("rev")
                 self.phase = "playing"
             else:
                 self.take_update(ev, data)
@@ -903,6 +1056,18 @@ class LiveGame(Conn):
                 self.reconnect()
         elif ev == "turn:timeout":
             self.log.warning("turn timed out")
+        elif ev == "state:rev" and self.g and data:
+            # the heartbeat (every 15 s): another rev than our last state = an update we missed
+            if self.g.get("rev") is not None and data.get("rev") != self.g.get("rev"):
+                self.guarded(self.request_state)
+
+    def request_state(self):
+        """Ask for the full state again (the server sends it as a state:update with resync)."""
+        now = time.time()
+        if now - self.last_state_request < 5:
+            return
+        self.last_state_request = now
+        self.call("state:request", {})
 
     def live_place(self, data):
         g = self.g
@@ -928,12 +1093,14 @@ class LiveGame(Conn):
             return
 
         def send(typ, params):
-            # live: the server acks, then broadcasts the new state (nothing on errors). The
-            # server also rebroadcasts the unchanged state every 15 s (sync loop), so wait for
-            # an update that differs from the state before the action.
+            # live: the server acks, then broadcasts the new state (nothing on errors). Now and
+            # then it also sends the unchanged state again (safety net), so wait for an update
+            # that differs from the state before the action; if none comes, ask for the state.
             before = fingerprint(self.g["state"])
             self.call("action", {"type": typ, "params": params})
-            self.wait_event("state:update", changed_from=before)
+            if not self.wait_event("state:update", changed_from=before, quiet=True):
+                self.guarded(self.request_state)
+                self.wait_event("state:update", timeout=5, changed_from=before)
         if not self.play_turn(S, me, g["sessionId"], send, lambda: self.g and self.g["state"]):
             self.retry_at = time.time() + self.RETRY
 
@@ -941,10 +1108,14 @@ class LiveGame(Conn):
         if ev == "state:update" and self.g:
             if self.newer(data["state"], self.g.get("state")):
                 self.g["state"] = data["state"]
+                if data.get("rev") is not None:
+                    self.g["rev"] = data["rev"]
             return True
         return False
 
-    def wait_event(self, kind, timeout=10, changed_from=None):
+    def wait_event(self, kind, timeout=10, changed_from=None, quiet=False):
+        """Wait for a `kind` update (that changed the state); other events wait in the stash.
+        True if it came."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -953,11 +1124,13 @@ class LiveGame(Conn):
                 break
             if ev == kind and self.take_update(ev, data):
                 if changed_from is None or fingerprint(self.g["state"]) != changed_from:
-                    return
+                    return True
                 continue
             if not self.take_update(ev, data):
                 self.stash.append((ev, data))
-        self.log.warning("no %s within %ss", kind, timeout)
+        if not quiet:
+            self.log.warning("no %s within %ss", kind, timeout)
+        return False
 
 
 class Rundenspiele(Conn):
@@ -975,17 +1148,27 @@ class Rundenspiele(Conn):
         self.refused = {}                # id -> why the server refused us
         self.last_poll = 0.0
         self.host_retry = 0.0            # no new hosting attempt before this time
+        self.join_retry = 0.0            # no new join before this time (the owner's games are full)
         self.thread = threading.Thread(target=self.run, daemon=True, name="rundenspiele")
 
+    POLL_EVERY = 60              # seconds between looks at the game list (the server's advice)
+
     def run(self):
-        self.connect()
+        while True:
+            try:
+                self.connect()
+                break
+            except Exception as e:  # noqa: BLE001 - e.g. suspended at the start: wait for it
+                wait = min(self.acc.limits.suspended_for() or 60, 600)
+                self.log.warning("not connected (%s), next try in %d s", e, wait)
+                time.sleep(wait)
         while True:
             try:
                 ev, data = self.next_event(2)
                 self.handle(ev, data)
             except queue.Empty:
                 pass
-            if time.time() - self.last_poll > 60:
+            if time.time() - self.last_poll > self.POLL_EVERY and not self.acc.limits.suspended_for():
                 self.guarded(self.poll)
 
     def handle(self, ev, data):
@@ -1021,7 +1204,8 @@ class Rundenspiele(Conn):
         cfg = s.get("config") or {}
         seats = s.get("seats") or []
         why = config_ok(cfg, len(seats)) or ("full" if not s.get("freeSeats") else None) \
-            or ("no player-bots" if self.acc.is_bot and not cfg.get("playerBots") else None)
+            or ("no player-bots" if self.acc.is_bot and not cfg.get("playerBots") else None) \
+            or ("bot filter" if self.acc.is_bot and s.get("playerBotsForYou") is False else None)
         if why:
             return why, True
         if s.get("id") in self.refused:
@@ -1033,26 +1217,29 @@ class Rundenspiele(Conn):
 
     def poll(self):
         self.last_poll = time.time()
-        lst = self.acc.get("/api/async").json()
+        lst = self.acc.async_list()
         self.mine, self.open = lst.get("mine", []), lst.get("open", [])
         st = self.mgr.settings
         j = st["join"]
-        if j["on"] and j["async"]:
+        joined_one = created = False
+        if j["on"] and j["async"] and time.time() >= self.join_retry:
             joined = sum(1 for s in self.mine if not s.get("isHost"))
             for s in self.open:
-                if joined >= j["max_async"]:
+                if joined >= j["max_async"] or time.time() < self.join_retry:
                     break
                 if not self.fit(s)[0] and self.join(s["id"]):
                     joined += 1
+                    joined_one = True
         if st["host"]["on"] and time.time() >= self.host_retry:
-            created = False
             for setup, missing in self.missing_hosted():
                 for _ in range(missing):
                     if not self.host(setup):
                         break
                     created = True
-            if created:
-                self.mine = self.acc.get("/api/async").json().get("mine", self.mine)
+                if time.time() < self.host_retry:
+                    break
+        if created or joined_one:            # the new games, before missing_hosted counts again
+            self.mine = self.acc.async_list().get("mine", self.mine)
         ids = {s.get("id") for s in self.mine}
         self.views = {k: v for k, v in self.views.items() if k in ids}
         due = [s for s in self.mine if s.get("yourTurn")]
@@ -1061,12 +1248,25 @@ class Rundenspiele(Conn):
         for s in due:
             self.guarded(self.open_game, s["id"])
 
+    GAMES_FULL_WAIT = 900        # seconds without joining/hosting after "too many games"
+
     def join(self, gid, picked=False):
-        r = self.acc.post(f"/api/async/{gid}/join", json={"civ": "random", "ability": "random"})
-        if r.ok and not r.json().get("error"):
+        try:
+            r = self.acc.post(f"/api/async/{gid}/join", json={"civ": "random", "ability": "random"})
+        except LimitError as e:
+            self.join_retry = time.time() + max(60.0, e.retry_after or 60.0)
+            self.log.warning("no Rundenspiel joined for now: %s", e)
+            return False
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if r.ok and not body.get("error"):
             self.log.info("joined Rundenspiel %s%s", gid, " (picked)" if picked else "")
             return True
-        err = (r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("error") or r.status_code
+        err = body.get("error") or r.status_code
+        if body.get("code") == "too_many_games":
+            # the owner's bots together have enough games: not this game's fault
+            self.join_retry = time.time() + self.GAMES_FULL_WAIT
+            self.log.info("no Rundenspiel joined for %d min: %s", self.GAMES_FULL_WAIT // 60, err)
+            return False
         if r.status_code < 500:
             self.refused[gid] = f"refused: {err}"    # e.g. no room for another player-bot
         self.log.info("Rundenspiel %s refused us: %s", gid, err)
@@ -1091,10 +1291,16 @@ class Rundenspiele(Conn):
         keys = ("mapKey", "playerCount", "kiCount", "difficulty", "civMode", "isPublic", "playerBotLimit", "ranked")
         cfg = dict({k: setup.get(k) for k in keys}, **host_options(setup), playerBots=True)
         cfg["ranked"] = bool(cfg["ranked"])
-        r = self.acc.post("/api/async", json={"config": cfg, "civ": "random", "ability": "random"})
+        try:
+            r = self.acc.post("/api/async", json={"config": cfg, "civ": "random", "ability": "random"})
+        except LimitError as e:
+            self.host_retry = time.time() + max(60.0, e.retry_after or 60.0)
+            self.log.warning("Rundenspiel not created for now: %s", e)
+            return False
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
         if not r.ok or body.get("error"):
-            self.host_retry = time.time() + 600
+            # the owner's bots have enough open or new games: wait longer (that is no strike)
+            self.host_retry = time.time() + (self.GAMES_FULL_WAIT if body.get("code") == "too_many_games" else 600)
             self.mgr.note = f"Rundenspiel not created: {body.get('error') or r.status_code}"
             self.log.warning(self.mgr.note)
             return False
@@ -1159,27 +1365,47 @@ class Rundenspiele(Conn):
 
 
 class Matchmaker(Conn):
-    """Ranked matchmaking: in the queue while the mode is "match" and no match game runs."""
+    """Ranked matchmaking: in the queue while the mode is "match" and no match game runs. Its
+    socket is open only then (a bot has 3 sockets: the match game needs this one's)."""
 
     def __init__(self, mgr):
         super().__init__(mgr, "matchmaking")
         self.queued = False
         self.waiting = None
+        self.socket_wait = 5.0       # no free socket: try again later rather than wait here
+        self.next_try = 0.0
         self.thread = threading.Thread(target=self.run, daemon=True, name="matchmaking")
 
+    def wanted(self):
+        return bool(self.mgr.settings["match"]) and self.acc.is_bot \
+            and not any(g.kind == "match" for g in self.mgr.active())
+
+    def online(self):
+        return self.slot and self.sio is not None and not self.closing
+
     def run(self):
-        self.connect()
         while True:
+            want = self.wanted()
+            if want and not self.online() and time.time() >= self.next_try:
+                try:
+                    self.connect()
+                except Exception as e:  # noqa: BLE001 - no socket free, suspended, offline
+                    wait = min(max(self.acc.limits.suspended_for(), 30.0), 600.0)
+                    self.log.info("matchmaking not connected (%s), next try in %d s", e, wait)
+                    self.next_try = time.time() + wait
+            elif not want and self.online():
+                if self.queued:
+                    self.guarded(self.leave_queue)
+                self.queued = False
+                self.close()
+                self.log.info("matchmaking socket closed")
             try:
                 ev, data = self.next_event(2)
                 self.handle(ev, data)
             except queue.Empty:
                 pass
-            want = self.mgr.settings["match"] and not any(g.kind == "match" for g in self.mgr.active())
-            if want and not self.queued:
+            if self.wanted() and self.online() and not self.queued:
                 self.guarded(self.join_queue)
-            elif not want and self.queued:
-                self.guarded(self.leave_queue)
 
     def join_queue(self):
         res = self.call("match:join", {})
@@ -1258,7 +1484,14 @@ class Manager:
     def start(self):
         """Log in and open the Rundenspiele and matchmaking connections."""
         self.check_engine()
-        self.acc.login()
+        while True:
+            try:
+                self.acc.login()
+                break
+            except LimitError as e:
+                wait = min(max(self.acc.limits.suspended_for(), 60.0), 600.0)
+                log.warning("login held back (%s), next try in %d s", e, wait)
+                time.sleep(wait)
         if not self.acc.is_bot:
             self.settings["match"] = False
         self.last_auth_check = time.time()
@@ -1296,9 +1529,22 @@ class Manager:
         return g.start()
 
     def live_ended(self, g):
-        if g.kind == "host" and g.phase == "failed":
+        if g.phase != "failed":
+            return
+        # "too many games" is the owner's bots together: nothing new for a while (no strike);
+        # other limits: a short pause; any other failure of a hosted lobby: don't hammer
+        wait = 900 if g.limit_code == "too_many_games" else 120 if g.limit_code else 60
+        if g.kind == "host":
             self.note = g.note
-            self.last_host_try = time.time() + 60       # don't hammer the server
+            self.last_host_try = time.time() + wait
+        elif g.kind == "join" and g.limit_code:
+            self.last_lobby_poll = time.time() + wait
+
+    def live_room(self, active):
+        """Sockets left for live games: the account's, less Rundenspiele, matchmaking (while
+        it queues) and the live games running."""
+        used = (1 if self.rs else 0) + (1 if self.mm and self.mm.wanted() else 0) + len(active)
+        return self.acc.limits.max_sockets - used
 
     def refuse(self, session_id, minutes=30):
         self.refused[session_id] = time.time() + minutes * 60
@@ -1320,6 +1566,8 @@ class Manager:
             return "no player-bots", True
         if self.acc.is_bot and s.get("playerBotsFree") == 0:
             return "no room for bots", True
+        if self.acc.is_bot and s.get("playerBotsForYou") is False:
+            return "bot filter", True
         if s.get("maxPlayers", 0) > MAX_PLAYERS:
             return f"{s['maxPlayers']} seats", True
         if self.refused.get(s.get("id"), 0) > time.time():
@@ -1335,6 +1583,8 @@ class Manager:
 
     def tick(self):
         now, st = time.time(), self.settings
+        if self.acc.limits.suspended_for():
+            return                       # suspended: every request would be refused
         if now - self.last_auth_check > 600:
             self.last_auth_check = now
             if self.acc.check_login():
@@ -1346,11 +1596,13 @@ class Manager:
         active = self.active()
         j, h = st["join"], st["host"]
         joined = [g for g in active if g.kind == "join"]
-        if j["on"] and j["live"] and len(joined) < j["max_live"] and now - self.last_lobby_poll > 15:
+        room = self.live_room(active)
+        if j["on"] and j["live"] and len(joined) < j["max_live"] and room > 0 and now - self.last_lobby_poll > 15:
             self.last_lobby_poll = now
             for s in self.public_lobbies():
                 if not self.lobby_fit(s)[0]:
                     self.start_live(lobby=s)
+                    room -= 1
                     break
         # hosted live games: per setup, so many open or running; lobbies nobody needs any
         # more (hosting off, setup removed, fewer wanted) are closed
@@ -1361,9 +1613,10 @@ class Manager:
             waiting = [g for g in mine if g.phase in ("connecting", "lobby")]
             for g in waiting[max(0, want - (len(mine) - len(waiting))):]:
                 g.leave("no longer hosted")
-            if len(mine) < want and now - self.last_host_try > 20:
+            if len(mine) < want and room > 0 and now - self.last_host_try > 20:
                 self.last_host_try = now
                 self.start_live(host_cfg=dict(setups[sid]))
+                room -= 1
 
     # ---------------------------------------------------------------- panel API
     def status(self):
@@ -1396,7 +1649,7 @@ class Manager:
                             "playerBots": s.get("playerBots"), "why": why, "hard": hard})
         games = []
         if self.rs:
-            for s in self.acc.get("/api/async").json().get("open", []):
+            for s in self.acc.async_list(max_age=60).get("open", []):
                 cfg = s.get("config") or {}
                 why, hard = self.rs.fit(s)
                 games.append({"id": s.get("id"), "joinCode": s.get("joinCode"), "mapKey": cfg.get("mapKey"),

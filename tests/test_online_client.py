@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from hochciv_ki.bridge import Bridge
 from hochciv_ki.env import TeacherAgent, decode_obs
 from hochciv_ki.online.client import Brain, Conn, LiveGame, Rundenspiele, engine_dir_of
+from hochciv_ki.online.limits import Limits
 
 ME = 0
 
@@ -146,7 +147,8 @@ def test_reconnect_and_poll_drop_views():
     rs.accept(view("A"))
     rs.accept(view("B"))
     rs.mgr.settings = {"join": {"on": False, "async": False}, "host": {"on": False}}
-    rs.acc = SimpleNamespace(get=lambda path: SimpleNamespace(json=lambda: {"mine": [{"id": "A"}], "open": []}))
+    rs.acc = SimpleNamespace(async_list=lambda max_age=0: {"mine": [{"id": "A"}], "open": []},
+                             limits=Limits())
     rs.poll()
     assert set(rs.views) == {"A"}, rs.views
 
@@ -462,7 +464,7 @@ def test_a_failed_reconnect_is_tried_again():
                 raise RuntimeError("/ is not a connected namespace.")
             return {}
 
-    acc = SimpleNamespace(check_login=lambda: False)
+    acc = SimpleNamespace(check_login=lambda: False, limits=Limits())
     c = Conn(SimpleNamespace(acc=acc, brain=None), "test")
     tries = []
 

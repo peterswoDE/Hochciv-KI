@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "template"), str(ROOT)]
 
 from online import client as cl          # noqa: E402
+from online.limits import Limits         # noqa: E402
 
 
 class Sock:
@@ -32,7 +33,7 @@ class Reconnect(unittest.TestCase):
         cl.time.sleep = self.sleep
 
     def test_a_failed_reconnect_is_tried_again(self):
-        acc = SimpleNamespace(check_login=lambda: False)
+        acc = SimpleNamespace(check_login=lambda: False, limits=Limits())
         c = cl.Conn(SimpleNamespace(acc=acc, brain=None), "test")
         tries = []
 
