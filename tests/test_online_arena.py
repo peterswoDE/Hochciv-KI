@@ -58,6 +58,32 @@ def test_an_arena_game_is_not_left():
         assert "resigned" in str(e)
 
 
+def test_the_arena_switch():
+    sent = []
+
+    def post(path, json=None):
+        sent.append((path, json))
+        return SimpleNamespace(status_code=200, ok=True, headers={"content-type": "application/json"},
+                               json=lambda: {"arenaLadderOptIn": json["arenaLadderOptIn"]})
+    m = Manager.__new__(Manager)
+    m.acc = SimpleNamespace(is_bot=True, arena=False, post=post)
+    assert m.set_arena(True) is True and m.acc.arena is True
+    assert sent == [("/api/auth/bot/arena", {"arenaLadderOptIn": True})]
+    # a server without the switch: say where to opt in instead
+    m.acc.post = lambda *a, **kw: SimpleNamespace(status_code=404, ok=False, headers={}, json=dict)
+    try:
+        m.set_arena(False)
+        raise AssertionError("no error")
+    except ValueError as e:
+        assert "website" in str(e) and m.acc.arena is True
+    m.acc.is_bot = False
+    try:
+        m.set_arena(True)
+        raise AssertionError("no error")
+    except ValueError:
+        pass
+
+
 def main():
     logging.basicConfig(level=logging.ERROR)
     tests = [(k, v) for k, v in globals().items() if k.startswith("test_")]

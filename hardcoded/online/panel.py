@@ -9,6 +9,7 @@ header must be the panel's own, so other web pages in the browser can't steer th
     POST /api/settings     {settings}                -> saved settings
     POST /api/join         {kind: live|async, id}
     POST /api/leave        {kind: live|async, id}
+    POST /api/arena        {on}                      -> {arena}: the bot in the arena or not
 """
 from __future__ import annotations
 
@@ -78,6 +79,8 @@ def serve(mgr, port=8780, open_browser=False):
                 if self.path == "/api/leave":
                     mgr.leave(body.get("kind"), body.get("id"))
                     return self.reply(200, {"ok": True})
+                if self.path == "/api/arena":
+                    return self.reply(200, {"arena": mgr.set_arena(bool(body.get("on")))})
             except ValueError as e:
                 return self.reply(400, {"error": str(e)})
             except Exception as e:  # noqa: BLE001

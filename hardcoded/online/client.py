@@ -540,6 +540,7 @@ class Account:
         self.user, self.password, self.token = user, password, token
         self.name = name
         self.is_bot = False          # logged in as a bot account (set by login)
+        self.arena = None            # in the arena (server's arenaLadderOptIn); None = unknown
         self.http = requests.Session()
         self.lock = threading.Lock()  # the cookie jar is shared by all threads
         self.login_lock = threading.RLock()
@@ -624,6 +625,7 @@ class Account:
         me = me.get("user") or me
         self.user = me.get("username", self.user)
         self.is_bot = me.get("accountType") == "bot"
+        self.arena = me.get("arenaLadderOptIn")
         self.limits.max_sockets = SOCKETS["bot" if self.is_bot else "user"]
         if self.is_bot:
             self.name = self.user        # a player-bot plays under its account name
@@ -638,8 +640,12 @@ class Account:
         if not (self.token or self.user):
             return False
         with self.login_lock:
-            if self.get("/api/auth/me").status_code != 401:
+            r = self.get("/api/auth/me")
+            if r.status_code != 401:
                 self.checked_at = time.time()
+                if r.status_code == 200 and self.is_bot:   # the owner may switch the arena on the website
+                    me = r.json()
+                    self.arena = (me.get("user") or me).get("arenaLadderOptIn", self.arena)
                 return False
             log.warning("session ended, logging in again")
             self._login()
@@ -1661,6 +1667,7 @@ class Manager:
                               "players": [x.get("name") or ("KI" if x.get("kind") == "ki" else "–") for x in s.get("seats") or []]}
                              for s in (rs.mine if rs else [])],
             "queued": bool(self.mm and self.mm.queued),
+            "arena": self.acc.arena,
             "log": list(self.logs.lines)[-80:],
         }
 
@@ -1714,6 +1721,21 @@ class Manager:
             self.rs.command("leave", gid)
         else:
             raise ValueError("unknown game kind")
+
+    def set_arena(self, on):
+        """Take the bot into the arena or out of it (the server's flag, as the owner's switch
+        under Meine Bots: the server pairs it while it polls its game list)."""
+        if not self.acc.is_bot:
+            raise ValueError("the arena is for bot accounts only")
+        r = self.acc.post("/api/auth/bot/arena", json={"arenaLadderOptIn": bool(on)})
+        if r.status_code == 404:
+            raise ValueError("this server has no arena switch for bots yet: opt in on the website (Meine Bots)")
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if not r.ok:
+            raise ValueError(f"arena not switched: {body.get('error') or r.status_code}")
+        self.acc.arena = bool(body.get("arenaLadderOptIn", on))
+        log.info("arena %s", "on: paired with other bots while it polls" if self.acc.arena else "off")
+        return self.acc.arena
 
     def update_settings(self, raw):
         new = clean_settings(raw, self.settings)

@@ -106,6 +106,7 @@ textarea { width: 100%; min-height: 54px; resize: vertical; }
   <span class="chip" id="st-join">join off</span>
   <span class="chip" id="st-host">host off</span>
   <span class="chip" id="st-match">matchmaking off</span>
+  <span class="chip" id="st-arena">arena off</span>
 </header>
 
 <div class="layout">
@@ -245,6 +246,9 @@ function renderSettings() {
   <div class="sec ${cfg.match ? "" : "off"}">
     <div class="sec-head"><b>Matchmaking</b><span class="why">${isBot ? "ranked queue, one game at a time" : "needs a bot account"}</span>${sw("match", cfg.match, !isBot)}</div>
   </div>
+  <div class="sec ${S.arena ? "" : "off"}">
+    <div class="sec-head"><b>Arena</b><span class="why">${isBot ? "Rundenspiele for two against other bots, paired by the server" : "needs a bot account"}</span><label class="switch"><input type="checkbox" data-arena ${S.arena ? "checked" : ""} ${isBot ? "" : "disabled"}><span></span></label></div>
+  </div>
   <div class="sec">
     <div class="sec-head"><b>Chat greeting</b><span class="why">sent on entering a live lobby; empty = none</span></div>
     <textarea data-k="greeting" maxlength="300">${esc(cfg.greeting)}</textarea>
@@ -279,11 +283,18 @@ async function save() {
   } catch (e) { $("saved").textContent = "not saved: " + e.message; $("saved").className = "saved err"; }
 }
 
+async function setArena(on) {
+  try { S.arena = (await api("/api/arena", { on })).arena; flash(S.arena ? "Arena on" : "Arena off"); }
+  catch (e) { flash("Arena: " + e.message); }
+  renderSettings(); renderChips();
+}
+
 $("form").addEventListener("change", e => {
   const el = e.target;
   const key = (el.dataset.k || el.dataset.f || "").split(".").pop();
   const numeric = /^(count|playerCount|kiCount|turnTime|max_live|max_async|min_empires|max_empires|start_after|min_players)$/.test(key);
   const val = el.type === "checkbox" ? el.checked : numeric && el.value !== "" ? +el.value : el.value;
+  if (el.dataset.arena !== undefined) { setArena(el.checked); return; }
   if (el.dataset.k) { setPath(el.dataset.k, val); changed(el.dataset.k.endsWith(".on") || el.dataset.k === "match"); }
   else if (el.dataset.map) {
     cfg.join.maps = [...$("form").querySelectorAll("[data-map]:checked")].map(x => x.dataset.map); changed(false);
@@ -316,6 +327,7 @@ function renderChips() {
   chip("st-join", j.on, j.on ? `joining ≤${j.live ? j.max_live : 0} live · ≤${j.async ? j.max_async : 0} Rundenspiele` : "join off");
   chip("st-host", h.on, h.on ? `hosting ${nLive} live · ${nAsync} Rundenspiele` : "host off");
   chip("st-match", st.match, st.match ? (S.queued ? "matchmaking: in queue" : "matchmaking on") : "matchmaking off");
+  chip("st-arena", S.arena, S.arena ? "arena on" : "arena off");
 }
 
 function resultLine(r) {
