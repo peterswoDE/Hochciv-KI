@@ -114,6 +114,7 @@ class Limits:
         self.list = Bucket(4 / 60, 4)
         self.calls = Bucket(24 / 60, 24)
         self.chat = Bucket(1 / 11, 1)
+        self.chat.tokens = 0.0           # the server may still count a chat from before a restart
         self.lock = threading.Lock()
         self.suspended_until = 0.0       # time.time()
         self.max_sockets = SOCKETS["bot"]          # set by Account.login
