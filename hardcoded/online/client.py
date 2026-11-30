@@ -27,6 +27,13 @@ eigenen Buckets (Limits), ein Live-Spiel nimmt erst den Platz (REST), dann einen
 eine Lobby, die den Bot abgelehnt hat, wird nicht erneut versucht, die Spieleliste kommt aus
 dem Cache (ETag), und eine Ablehnung durch ein Limit wird abgewartet (retryAfter) statt als
 abgelehnter Zug zu zählen. Während einer Sperre geht nichts raus, danach meldet er sich neu an.
+
+Arena (Server async/ladder.js): der Server paart Bot-Konten, deren Besitzer sie angemeldet hat
+(Webseite: Meine Bots -> An der Arena für Rundenspiele teilnehmen), solange der Bot in den
+letzten fünf Minuten seine Spieleliste abgefragt hat – das macht der Rundenspiele-Poll jede
+Minute. Eine Arena-Partie ist ein Rundenspiel zu zweit auf der Plättchenkarte, in dem beide Bots
+von Anfang an sitzen; sie wird wie jedes andere gespielt, zählt aber weder als beigetreten
+(max_async) noch als gehostet (Setups) und kann nur aufgegeben, nicht verlassen werden.
 """
 from __future__ import annotations
 
@@ -112,6 +119,12 @@ def read_env(path):
 def fingerprint(state) -> int:
     """Changes with every applied action (resources, positions, logs, ...)."""
     return hash(json.dumps(state, sort_keys=True))
+
+
+def is_arena(game: dict) -> bool:
+    """A game of the arena (server async/ladder.js): the server seats two bots, nobody joins it."""
+    cfg = game.get("config") or {}
+    return bool(cfg.get("arena") or cfg.get("arenaLadder"))
 
 
 def is_marathon(cfg: dict) -> bool:
@@ -1149,6 +1162,7 @@ class Rundenspiele(Conn):
         self.last_poll = 0.0
         self.host_retry = 0.0            # no new hosting attempt before this time
         self.join_retry = 0.0            # no new join before this time (the owner's games are full)
+        self.arena_seen = set()          # arena games already logged
         self.thread = threading.Thread(target=self.run, daemon=True, name="rundenspiele")
 
     POLL_EVERY = 60              # seconds between looks at the game list (the server's advice)
@@ -1217,13 +1231,14 @@ class Rundenspiele(Conn):
 
     def poll(self):
         self.last_poll = time.time()
-        lst = self.acc.async_list()
+        lst = self.acc.async_list()           # also keeps the bot "there" for the arena's pairing
         self.mine, self.open = lst.get("mine", []), lst.get("open", [])
+        self.note_arena()
         st = self.mgr.settings
         j = st["join"]
         joined_one = created = False
         if j["on"] and j["async"] and time.time() >= self.join_retry:
-            joined = sum(1 for s in self.mine if not s.get("isHost"))
+            joined = sum(1 for s in self.mine if not s.get("isHost") and not is_arena(s))
             for s in self.open:
                 if joined >= j["max_async"] or time.time() < self.join_retry:
                     break
@@ -1272,13 +1287,23 @@ class Rundenspiele(Conn):
         self.log.info("Rundenspiel %s refused us: %s", gid, err)
         return False
 
+    def note_arena(self):
+        """Log the arena games the server put the bot in (once each)."""
+        for s in self.mine:
+            if is_arena(s) and s.get("id") not in self.arena_seen:
+                self.arena_seen.add(s.get("id"))
+                me = self.acc.name
+                rival = [x.get("name") for x in s.get("seats") or [] if x.get("name") and x.get("name") != me]
+                self.log.info("arena game %s against %s (%s, round %s)", s.get("joinCode") or s.get("id"),
+                              ", ".join(rival) or "?", s.get("status"), s.get("round"))
+
     def missing_hosted(self):
         """[(setup, how many more to host)] for the Rundenspiel setups. Hosted games belong to
         the first setup with their map, empires and humans that still has room."""
         setups = [x for x in self.mgr.settings["host"]["setups"] if x["kind"] == "async" and x["count"] > 0]
         have = {x["id"]: 0 for x in setups}
         for g in self.mine:
-            if not g.get("isHost"):
+            if not g.get("isHost") or is_arena(g):     # the arena's games are the server's
                 continue
             key = setup_key(g.get("config") or {})
             for x in setups:
@@ -1630,7 +1655,8 @@ class Manager:
                               "empires": (s.get("config") or {}).get("playerCount"),
                               "ranked": bool((s.get("config") or {}).get("ranked")),
                               "mode": mode_label(s.get("config") or {}),
-                              "isHost": s.get("isHost"), "round": s.get("round"), "yourTurn": s.get("yourTurn"),
+                              "isHost": s.get("isHost"), "arena": is_arena(s),
+                              "round": s.get("round"), "yourTurn": s.get("yourTurn"),
                               "waitingFor": s.get("waitingFor"), "mapKey": (s.get("config") or {}).get("mapKey"),
                               "players": [x.get("name") or ("KI" if x.get("kind") == "ki" else "–") for x in s.get("seats") or []]}
                              for s in (rs.mine if rs else [])],
@@ -1683,6 +1709,8 @@ class Manager:
                 raise ValueError("game not found")
             g.leave("left by the panel")
         elif kind == "async" and self.rs:
+            if any(s.get("id") == gid and is_arena(s) for s in self.rs.mine):
+                raise ValueError("an arena game can only be resigned, not left")
             self.rs.command("leave", gid)
         else:
             raise ValueError("unknown game kind")

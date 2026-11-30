@@ -342,11 +342,11 @@ function renderRunning() {
     }).join("") : `<tr><td class="empty">No live games.</td></tr>`;
   const mine = S.rundenspiele;
   $("mine").innerHTML = mine.length ? `<tr><th>Rundenspiel</th><th>Map</th><th>Players</th><th>Status</th><th class="r">Round</th><th></th></tr>` +
-    mine.map(g => `<tr><td>${esc(g.joinCode)} <span class="why">${g.isHost ? "hosted" : "joined"}</span></td><td>${esc(mapName(g.mapKey))}${g.empires ? ` · ${g.empires}` : ""}${g.ranked ? " 🔥" : ""}${modeLine(g)}</td>
+    mine.map(g => `<tr><td>${esc(g.joinCode)} <span class="why">${g.arena ? "🏟 arena" : g.isHost ? "hosted" : "joined"}</span></td><td>${esc(mapName(g.mapKey))}${g.empires ? ` · ${g.empires}` : ""}${g.ranked ? " 🔥" : ""}${modeLine(g)}</td>
       <td>${esc(g.players.join(", "))}</td>
       <td><span class="ph ${esc(g.status)}">${esc(g.status)}</span> ${g.yourTurn ? '<span class="turn">its turn</span>' : `<span class="why">${esc(g.waitingFor || "")}</span>`}</td>
       <td class="r">${g.round || ""}</td>
-      <td class="r"><button class="small" data-leave="async" data-id="${esc(g.id)}" data-running="${g.status === "playing"}">Leave</button></td></tr>`).join("")
+      <td class="r">${g.arena ? "" : `<button class="small" data-leave="async" data-id="${esc(g.id)}" data-running="${g.status === "playing"}">Leave</button>`}</td></tr>`).join("")
     : `<tr><td class="empty">No Rundenspiele.</td></tr>`;
 }
 
