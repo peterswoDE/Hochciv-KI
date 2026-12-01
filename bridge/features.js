@@ -31,6 +31,14 @@ const CAND_TYPES = ['tech', 'free', 'back', 'pick', 'copyf', 'copyp', 'gfree', '
 
 function makeFeatures(E, konst) {
   const fn = name => (typeof E[name] === 'function' ? E[name] : konst(name));
+  /* A siege as the nets learned it (counter / 2, two hits in a row): 1/2 when the next hit takes
+     the city, 0 before. Since v114 a capital needs three hits (siegeHitsLeft): its first one still
+     says 0, so the scale and the meaning stay. Older engines have no siegeHitsLeft: two hits. */
+  const HITS_LEFT = fn('siegeHitsLeft');
+  const siegeLevel = (S, e, city) => {
+    const left = HITS_LEFT ? HITS_LEFT(S, e, city) : 2 - ((S.sieges || {})[e + '|' + city.id] || 0);
+    return Math.min(1, Math.max(0, 2 - left) / 2);
+  };
   const citiesOf = fn('citiesOf'), armiesOf = fn('armiesOf'), popOf = fn('popOf'),
     worldPop = fn('worldPop'), roadLevel = fn('roadLevel'),
     capitalsTaken = fn('capitalsTaken'), abilitiesOf = fn('abilitiesOf'),
@@ -68,7 +76,7 @@ function makeFeatures(E, konst) {
     ['mp', 1, 4],                     // observer's army: movement left / 4
     ['road', 1, 2],                   // road level / 2
     ['bought', NSEAT, 1],             // colony bought by seat
-    ['siege', 1, 2],                  // siege counter on a city / 2
+    ['siege', 1, 2],                  // siege on a city: 1/2 when the next hit takes it (siegeLevel)
     ['barbCity', 1, 5],               // barbarian city pop / 5
     ['barbArmy', 1, 1],               // barbarian armies
     ['wonder', 1, 3],                 // wonders in the city / 3
@@ -127,9 +135,9 @@ function makeFeatures(E, konst) {
       if (a.owner === me) put(CH.mp, a.r, a.c, (a.mp || 0) / 4);
     }
     for (const sk in S.sieges) {
-      const [, cid] = sk.split('|');
+      const [e, cid] = sk.split('|');
       const ct = S.cities.find(x => x.id === +cid);
-      if (ct) put(CH.siege, ct.r, ct.c, S.sieges[sk] / 2);
+      if (ct) put(CH.siege, ct.r, ct.c, siegeLevel(S, +e, ct));
     }
     return out;
   }
@@ -234,11 +242,12 @@ function makeFeatures(E, konst) {
         cult = c[3] > 0 ? 1 : 0.9 * (Math.min(c[1], 3) + Math.min(c[2], 2)) / 5;
       }
       // military: captured capitals (the marathon needs two), plus the best running siege of
-      // an enemy capital – a capture takes two successful siege turns in a row
+      // an enemy capital – a capture takes two successful siege turns in a row (since v114 three
+      // at a capital, siegeLevel)
       let siege = 0;
       for (const c of S.cities) {
         if (!c.cap || c.owner === pi || S.players[c.owner].kind === 'barbar') continue;
-        siege = Math.max(siege, Math.min(1, ((S.sieges || {})[pi + '|' + c.id] || 0) / 2));
+        siege = Math.max(siege, siegeLevel(S, pi, c));
       }
       const mil = Math.min(1, (capitalsTaken(p) + siege) / toWin);
       const claim = (S.claims || []).some(c => c.pi === pi) ? 1 : 0;

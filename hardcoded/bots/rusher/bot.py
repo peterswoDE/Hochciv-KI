@@ -88,7 +88,7 @@ class Rusher:
         self.guard_ids = set()
         tgt = self.target()
         # a siege that takes the target capital this turn wins the game: first
-        if tgt and (t.S.get("sieges") or {}).get(f"{t.pi}|{tgt['id']}", 0) >= 1 and self.strike(tgt):
+        if tgt and self.hits_left(t.pi, tgt) <= 1 and self.strike(tgt):
             return
         if self.answer_claims and self.answer_claim():
             return
@@ -117,6 +117,14 @@ class Rusher:
             return
         self.leave_cities()
         self.spend_rest()
+
+    def hits_left(self, e, city) -> int:
+        """Winning siege turns enemy `e` still needs to take `city`: two in a row (SIEGE_HITS),
+        at a capital since v114 three that don't expire (CAPITAL_SIEGE_HITS). Engines before
+        v114 have neither constant: two everywhere."""
+        t = self.t
+        need = (t.const("CAPITAL_SIEGE_HITS") if city.get("cap") else t.const("SIEGE_HITS")) or 2
+        return need - ((t.S.get("sieges") or {}).get(f"{e}|{city['id']}", 0) or 0)
 
     def answer_claim(self) -> bool:
         """An enemy claimed a victory this round: no capture possible, so only a claim of my
@@ -699,7 +707,7 @@ class Rusher:
                 if t.grid.is_land(r, c) and not t.city_at(r, c)]
 
     def defend(self):
-        """Hold every city under siege (one hit taken: the next one takes it) and the capital
+        """Hold every city under siege (the next hit takes it, hits_left) and the capital
         whenever an enemy could hit it: helpers next to the city and power until the defense
         beats the strongest attack the enemy could bring. Each plan (0, 1, 2 ... helpers) is
         tried on a fork; the cheapest that holds runs."""
@@ -708,7 +716,7 @@ class Rusher:
         sieges = t.S.get("sieges") or {}
         order = sorted(t.cities(), key=lambda c: (not c.get("cap"), -c["pop"]))
         for city in order:
-            hit = any(sieges.get(f"{e}|{city['id']}", 0) >= 1 for e in t.enemies())
+            hit = any(self.hits_left(e, city) <= 1 for e in t.enemies())
             if not hit and not city.get("cap"):
                 continue
             if hit:
@@ -760,7 +768,8 @@ class Rusher:
         after = own - min(own, math.ceil((pnow or 0) / (decay or 2)))
         budget = max(0, (inc or {}).get("coins", 0))
         d0 = t.q("defenseValue", "$S", {"$city": city["id"]})
-        per_pop = 2 if city.get("cap") else 1
+        # the capital: 1 more per population in v108–v113 (CAPITAL_DEFENSE), none before and since v114
+        per_pop = 1 + ((t.const("CAPITAL_DEFENSE") or 0) if city.get("cap") else 0)
         best = d0
         for m in (0, 1):
             c = cost1 if m else 0

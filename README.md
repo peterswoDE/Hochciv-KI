@@ -311,6 +311,25 @@ clients play v6.
   0.66 from iteration 10 to 40, 3p against the rusher 0.54 → 0.16. Stopped at iteration 41.
   Like ppo14, the search phase together with games against a fixed network breaks the policy.
 
+## Engine v114 (2026-12-01)
+
+v113/v114: a capital defends like any city (`CAPITAL_DEFENSE` is gone) and falls after
+`CAPITAL_SIEGE_HITS` = 3 won sieges by the same attacker, which don't expire; other cities still
+need `SIEGE_HITS` = 2 in a row (engine `siegeHitsLeft`). Also railroad steps cost 1/10 movement,
+skipped ages are rolled, Venice grows twice as often, Germany stacks military and special techs,
+and the KI no longer researches a tech twice. The server keeps v113 for running Rundenspiele.
+
+- `bridge/features.js`: the siege plane and the military progress go through `siegeLevel`, which
+  keeps the learned meaning (0.5 = the next won siege takes the city, 1 = taken). Two hits of three
+  on a capital read like one hit of two elsewhere. On engines before v114 the values are unchanged,
+  so the layout and the nets stay as they are.
+- `hardcoded/bots/rusher/bot.py`: `hits_left` replaces the fixed "one more hit" in the strike and
+  defence checks, and the capital bonus in `potential` only applies where `CAPITAL_DEFENSE` exists
+  (v108–v113).
+
+Rusher (`hardcoded/`) against KI schwer on v114, 16 seeds per mode, new code / code before:
+tile2 10 / 8, tile3 9 / 7, orig4 5 / 4 (all 24 / 19 of 48). The selftest passes on v114.
+
 ## v3 (production model from 2026-11-03 to 2026-11-06)
 
 `checkpoints/v3.pt` = run B' (`checkpoints/ppo4/best.pt`, iteration 80): PPO from v2 on the v2 mix
