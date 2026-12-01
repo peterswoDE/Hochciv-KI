@@ -60,5 +60,20 @@ class Smoke(unittest.TestCase):
         self.check_civ("china", n=3, seed=7)
 
 
+class OldEngines(unittest.TestCase):
+    """The server keeps old versions for running Rundenspiele (multiplayer-server/HochCiv-vNNN).
+    The bots must play them too: a constant the old engine lacks reads as None, not an error."""
+
+    def test_rusher_on_kept_versions(self):
+        dirs = sorted((ROOT.parent.parent / "multiplayer-server").glob("HochCiv-v*/js"))
+        if not dirs:
+            self.skipTest("no multiplayer-server next to Hochciv-KI")
+        for d in dirs:
+            with self.subTest(engine=d.parent.name), Bridge(d) as br:
+                r = play_game(br, {0: Rusher()}, seats(2, 0), 3, "plaettchen")
+                self.assertTrue(r["winners"], r)
+                self.assertEqual(r["errors"], 0, r)
+
+
 if __name__ == "__main__":
     unittest.main()

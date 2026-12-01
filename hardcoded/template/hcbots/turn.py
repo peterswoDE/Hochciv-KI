@@ -34,10 +34,11 @@ class Turn:
         return self.S["round"]
 
     def const(self, name: str):
-        """A constant of the engine (e.g. SLAVERY_COINS), cached per bridge."""
+        """A constant of the engine (e.g. SLAVERY_COINS), cached per bridge; None if this engine
+        version has none of that name (JSON drops the undefined)."""
         cache = self.b.__dict__.setdefault("_consts", {})
         if name not in cache:
-            cache[name] = self.b.call("consts", names=[name])["consts"][name]
+            cache[name] = self.b.call("consts", names=[name])["consts"].get(name)
         return cache[name]
 
     def has(self, tech: str, pi: int | None = None) -> bool:
